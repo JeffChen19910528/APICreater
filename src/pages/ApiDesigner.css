@@ -255,3 +255,9 @@
   font-size: 13px;
   border: 1px solid #2d3748;
 }
+
+/* Skip layout work for rows scrolled out of view (large imports). */
+.api-list-item {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 44px;
+}

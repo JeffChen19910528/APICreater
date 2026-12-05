@@ -1,5 +1,6 @@
-import React, { useState } from 'react';
+import React, { useCallback, useMemo, useState } from 'react';
 import SchemaBuilder from '../components/SchemaBuilder';
+import { nextApiId, unusedPath } from '../utils/apiTemplates';
 import './ApiDesigner.css';
 
 const HTTP_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'];
@@ -11,45 +12,63 @@ const METHOD_COLORS = {
   DELETE: '#fc8181'
 };
 
-const newApi = () => ({
-  id: Date.now(),
+const newApi = (apis) => ({
+  id: nextApiId(),
   method: 'GET',
-  path: '/resource',
+  path: unusedPath(apis),
   description: '',
   requestSchema: {},
   responseSchema: { id: 'int', message: 'string' }
+});
+
+// Memoised so that typing in the editor does not re-render the whole list.
+const ApiListItem = React.memo(function ApiListItem({ api, active, onSelect, onDelete }) {
+  return (
+    <div className={`api-list-item ${active ? 'active' : ''}`} onClick={() => onSelect(api)}>
+      <span
+        className="method-badge"
+        style={{ color: METHOD_COLORS[api.method], borderColor: METHOD_COLORS[api.method] + '40' }}
+      >
+        {api.method}
+      </span>
+      <span className="api-path">{api.path}</span>
+      <button
+        className="api-delete-btn"
+        onClick={e => { e.stopPropagation(); onDelete(api.id); }}
+        title="刪除"
+      >✕</button>
+    </div>
+  );
 });
 
 export default function ApiDesigner({ apis, setApis }) {
   const [selectedId, setSelectedId] = useState(null);
   const [editingApi, setEditingApi] = useState(null);
 
-  const selected = apis.find(a => a.id === selectedId);
+  const selected = useMemo(() => apis.find(a => a.id === selectedId), [apis, selectedId]);
 
   const handleAdd = () => {
-    const api = newApi();
+    const api = newApi(apis);
     setApis(prev => [...prev, api]);
     setSelectedId(api.id);
     setEditingApi({ ...api });
   };
 
-  const handleSelect = (api) => {
+  const handleSelect = useCallback((api) => {
     setSelectedId(api.id);
     setEditingApi({ ...api });
-  };
+  }, []);
 
   const handleSave = () => {
     if (!editingApi) return;
     setApis(prev => prev.map(a => a.id === editingApi.id ? { ...editingApi } : a));
   };
 
-  const handleDelete = (id) => {
+  const handleDelete = useCallback((id) => {
     setApis(prev => prev.filter(a => a.id !== id));
-    if (selectedId === id) {
-      setSelectedId(null);
-      setEditingApi(null);
-    }
-  };
+    setSelectedId(current => (current === id ? null : current));
+    setEditingApi(current => (current && current.id === id ? null : current));
+  }, [setApis]);
 
   const updateEditing = (field, val) => {
     setEditingApi(prev => ({ ...prev, [field]: val }));
@@ -75,24 +94,13 @@ export default function ApiDesigner({ apis, setApis }) {
             </div>
           )}
           {apis.map(api => (
-            <div
+            <ApiListItem
               key={api.id}
-              className={`api-list-item ${selectedId === api.id ? 'active' : ''}`}
-              onClick={() => handleSelect(api)}
-            >
-              <span
-                className="method-badge"
-                style={{ color: METHOD_COLORS[api.method], borderColor: METHOD_COLORS[api.method] + '40' }}
-              >
-                {api.method}
-              </span>
-              <span className="api-path">{api.path}</span>
-              <button
-                className="api-delete-btn"
-                onClick={e => { e.stopPropagation(); handleDelete(api.id); }}
-                title="刪除"
-              >✕</button>
-            </div>
+              api={api}
+              active={selectedId === api.id}
+              onSelect={handleSelect}
+              onDelete={handleDelete}
+            />
           ))}
         </div>
       </div>

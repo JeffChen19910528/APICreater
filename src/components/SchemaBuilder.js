@@ -3,6 +3,13 @@ import './SchemaBuilder.css';
 
 const FIELD_TYPES = ['string', 'int', 'number', 'boolean', 'array', 'object'];
 
+// First `fieldN` not already present, so adding never overwrites a field.
+function unusedKey(object) {
+  let n = Object.keys(object).length + 1;
+  while (Object.hasOwn(object, `field${n}`)) n++;
+  return `field${n}`;
+}
+
 function SchemaField({ fieldKey, value, onChange, onRemove, depth = 0 }) {
   const isObject = typeof value === 'object' && value !== null && !Array.isArray(value);
 
@@ -25,7 +32,7 @@ function SchemaField({ fieldKey, value, onChange, onRemove, depth = 0 }) {
   };
 
   const addChildField = () => {
-    const newKey = `field${Object.keys(value).length + 1}`;
+    const newKey = unusedKey(value);
     onChange(fieldKey, { ...value, [newKey]: 'string' });
   };
 
@@ -82,7 +89,7 @@ export default function SchemaBuilder({ label, schema, onChange }) {
   const fields = schema || {};
 
   const handleAddField = () => {
-    const newKey = `field${Object.keys(fields).length + 1}`;
+    const newKey = unusedKey(fields);
     onChange({ ...fields, [newKey]: 'string' });
   };
 

@@ -1,4 +1,5 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
+import { crudTemplates, tableProblem } from '../utils/apiTemplates';
 import './DatabaseImport.css';
 
 const DB_TYPES = [
@@ -8,49 +9,6 @@ const DB_TYPES = [
   { value: 'mssql',      label: 'MS SQL Server', defaultPort: 1433 },
   { value: 'oracle',     label: 'Oracle',      defaultPort: 1521 }
 ];
-
-const CRUD_TEMPLATES = (tableName, columns) => {
-  const colSchema = {};
-  columns.forEach(c => { colSchema[c.name] = c.type; });
-  const nonPkSchema = {};
-  columns.filter(c => !c.primaryKey).forEach(c => { nonPkSchema[c.name] = c.type; });
-  const pkCol = columns.find(c => c.primaryKey);
-  const pkName = pkCol ? pkCol.name : 'id';
-
-  const base = Date.now();
-  return [
-    {
-      id: base + 1, method: 'GET',    path: `/${tableName}`,
-      description: `取得所有 ${tableName}`,
-      requestSchema: {}, responseSchema: colSchema,
-      tableName, tableColumns: columns
-    },
-    {
-      id: base + 2, method: 'GET',    path: `/${tableName}/:${pkName}`,
-      description: `取得單筆 ${tableName}`,
-      requestSchema: {}, responseSchema: colSchema,
-      tableName, tableColumns: columns
-    },
-    {
-      id: base + 3, method: 'POST',   path: `/${tableName}`,
-      description: `建立 ${tableName}`,
-      requestSchema: nonPkSchema, responseSchema: colSchema,
-      tableName, tableColumns: columns
-    },
-    {
-      id: base + 4, method: 'PUT',    path: `/${tableName}/:${pkName}`,
-      description: `更新 ${tableName}`,
-      requestSchema: nonPkSchema, responseSchema: colSchema,
-      tableName, tableColumns: columns
-    },
-    {
-      id: base + 5, method: 'DELETE', path: `/${tableName}/:${pkName}`,
-      description: `刪除 ${tableName}`,
-      requestSchema: {}, responseSchema: { message: 'string' },
-      tableName, tableColumns: columns
-    }
-  ];
-};
 
 export default function DatabaseImport({ setApis, onNavigate, setDbConfig }) {
   const [dbType, setDbType] = useState('mysql');
@@ -64,6 +22,16 @@ export default function DatabaseImport({ setApis, onNavigate, setDbConfig }) {
   const [selected, setSelected] = useState({});
 
   const currentDbType = DB_TYPES.find(d => d.value === dbType);
+
+  // Tables whose names cannot safely appear in generated code, computed once.
+  const problems = useMemo(() => {
+    const found = {};
+    Object.entries(schema || {}).forEach(([name, columns]) => {
+      const problem = tableProblem(name, columns);
+      if (problem) found[name] = problem;
+    });
+    return found;
+  }, [schema]);
 
   const handleTypeChange = (type) => {
     setDbType(type);
@@ -107,7 +75,7 @@ export default function DatabaseImport({ setApis, onNavigate, setDbConfig }) {
       if (result.success) {
         setSchema(result.schema);
         const all = {};
-        Object.keys(result.schema).forEach(t => { all[t] = true; });
+        Object.entries(result.schema).forEach(([t, columns]) => { all[t] = !tableProblem(t, columns); });
         setSelected(all);
       } else {
         setError(result.error || '連線失敗');
@@ -120,12 +88,13 @@ export default function DatabaseImport({ setApis, onNavigate, setDbConfig }) {
   };
 
   const toggleTable = (tableName) => {
+    if (problems[tableName]) return;
     setSelected(prev => ({ ...prev, [tableName]: !prev[tableName] }));
   };
 
   const toggleAll = (val) => {
     const next = {};
-    Object.keys(schema).forEach(t => { next[t] = val; });
+    Object.keys(schema).forEach(t => { next[t] = val && !problems[t]; });
     setSelected(next);
   };
 
@@ -133,12 +102,13 @@ export default function DatabaseImport({ setApis, onNavigate, setDbConfig }) {
     const newApis = [];
     Object.entries(selected).forEach(([tableName, isSelected]) => {
       if (!isSelected) return;
-      const columns = schema[tableName];
-      newApis.push(...CRUD_TEMPLATES(tableName, columns));
+      newApis.push(...crudTemplates(tableName, schema[tableName]));
     });
     if (newApis.length === 0) return;
 
-    setApis(prev => [...prev, ...newApis]);
+    // Re-importing a table replaces its endpoints instead of duplicating them.
+    const imported = new Set(newApis.map(a => `${a.method} ${a.path}`));
+    setApis(prev => [...prev.filter(a => !imported.has(`${a.method} ${a.path}`)), ...newApis]);
     if (setDbConfig) setDbConfig(buildDbConfig());
     onNavigate('designer');
   };
@@ -276,12 +246,14 @@ export default function DatabaseImport({ setApis, onNavigate, setDbConfig }) {
                   <input
                     type="checkbox"
                     checked={!!selected[tableName]}
+                    disabled={!!problems[tableName]}
                     onChange={() => toggleTable(tableName)}
                     onClick={e => e.stopPropagation()}
                   />
                 </div>
                 <div className="table-item-info">
                   <div className="table-item-name">{tableName}</div>
+                  {problems[tableName] && <div className="db-error">無法匯入：{problems[tableName]}</div>}
                   <div className="table-item-cols">
                     {columns.map(c => (
                       <span
@@ -304,7 +276,7 @@ export default function DatabaseImport({ setApis, onNavigate, setDbConfig }) {
 
           <div className="import-footer">
             <span className="import-count">
-              已選 {selectedCount} 張資料表 → 將產生 {selectedCount * 5} 個 API
+              已選 {selectedCount} 張資料表
             </span>
             <button
               className="import-btn"

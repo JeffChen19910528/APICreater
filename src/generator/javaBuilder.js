@@ -1,23 +1,41 @@
 // ─── Java Spring Boot Code Generator ─────────────────────────────────────────
 
-const { groupByResource, getTableMeta } = require('./shared');
+const { groupByResource, subPathOf, pathParams, uniqueName } = require('./shared');
+const { buildJavaDbProps, buildApiKeyFilter, buildJavaDbController } = require('./javaDbBuilder');
 
 // ─── Version Configurations ───────────────────────────────────────────────────
 
 const JAVA_VERSION_CONFIG = {
   springboot3: {
-    springBootVersion: '3.2.0',
+    springBootVersion: '3.5.16',
     javaVersion: '17',
     groupId: '',          // filled at runtime
     jakartaImport: true,  // Spring Boot 3 uses jakarta.*
-    label: 'Spring Boot 3.2 (Java 17)'
+    label: 'Spring Boot 3.5 (Java 17)',
+    securityOverrides: {
+      'tomcat.version': '10.1.62',
+      'jackson-bom.version': '2.21.9',
+      'log4j2.version': '2.25.5',
+      'commons-lang3.version': '3.18.0',
+      'postgresql.version': '42.7.15'
+    }
   },
   springboot2: {
     springBootVersion: '2.7.18',
     javaVersion: '11',
     groupId: '',
     jakartaImport: false, // Spring Boot 2 uses javax.*
-    label: 'Spring Boot 2.7 (Java 11)'
+    label: 'Spring Boot 2.7 (Java 11)',
+    securityOverrides: {
+      'tomcat.version': '9.0.124',
+      'spring-framework.version': '5.3.39',
+      'jackson-bom.version': '2.18.12',
+      'logback.version': '1.2.13',
+      'snakeyaml.version': '1.33',
+      'log4j2.version': '2.25.5',
+      'commons-lang3.version': '3.18.0',
+      'postgresql.version': '42.7.15'
+    }
   }
 };
 
@@ -50,12 +68,26 @@ function toJavaDefault(val) {
 // ─── Naming helpers ───────────────────────────────────────────────────────────
 
 function toPascal(str) {
-  return str.split(/[_\-\/\s]/).map(s => s.charAt(0).toUpperCase() + s.slice(1)).join('');
+  return str.split(/[_\-./\s]/).map(s => s.charAt(0).toUpperCase() + s.slice(1)).join('');
 }
 
 function toCamel(str) {
   const p = toPascal(str);
   return p.charAt(0).toLowerCase() + p.slice(1);
+}
+
+const JAVA_KEYWORDS = new Set((
+  'abstract assert boolean break byte case catch char class const continue default do double else enum ' +
+  'extends false final finally float for goto if implements import instanceof int interface long native ' +
+  'new null package private protected public return short static strictfp super switch synchronized this ' +
+  'throw throws transient true try void volatile while'
+).split(' '));
+
+// A field name that is never a reserved word.
+function toField(key) {
+  const name = toCamel(key) || key;
+  // `class` is also excluded because getClass() is final on java.lang.Object.
+  return JAVA_KEYWORDS.has(name) ? name + '_' : name;
 }
 
 function toPackageName(str) {
@@ -90,7 +122,7 @@ function buildFields(schema, indent = '    ') {
   return Object.entries(schema).map(([key, val]) => {
     const jType = toJavaType(val);
     const defVal = toJavaDefault(val);
-    return `${indent}private ${jType} ${toCamel(key)} = ${defVal};`;
+    return `${indent}private ${jType} ${toField(key)} = ${defVal};`;
   }).join('\n');
 }
 
@@ -98,8 +130,8 @@ function buildGettersSetters(schema, indent = '    ') {
   if (!schema || typeof schema !== 'object' || Object.keys(schema).length === 0) return '';
   return Object.entries(schema).map(([key, val]) => {
     const jType = toJavaType(val);
-    const fieldName = toCamel(key);
-    const propName = toPascal(key);
+    const fieldName = toField(key);
+    const propName = fieldName.charAt(0).toUpperCase() + fieldName.slice(1);
     return [
       `${indent}public ${jType} get${propName}() { return ${fieldName}; }`,
       `${indent}public void set${propName}(${jType} ${fieldName}) { this.${fieldName} = ${fieldName}; }`
@@ -125,143 +157,26 @@ function buildReturnMap(schema) {
     `${lines}\n            return map;\n        }).get()`;
 }
 
-// ─── DB helpers ───────────────────────────────────────────────────────────────
+// ─── DB dependencies ──────────────────────────────────────────────────────────
+
+const dependency = (groupId, artifactId, version) => `    <dependency>
+      <groupId>${groupId}</groupId>
+      <artifactId>${artifactId}</artifactId>${version ? `\n      <version>${version}</version>` : ''}
+      <scope>runtime</scope>
+    </dependency>`;
 
 const JAVA_DB_DEPS = {
-  mysql: `    <dependency>
-      <groupId>com.mysql</groupId>
-      <artifactId>mysql-connector-j</artifactId>
-      <scope>runtime</scope>
-    </dependency>`,
-  postgresql: `    <dependency>
-      <groupId>org.postgresql</groupId>
-      <artifactId>postgresql</artifactId>
-      <scope>runtime</scope>
-    </dependency>`,
-  sqlite: `    <dependency>
-      <groupId>org.xerial</groupId>
-      <artifactId>sqlite-jdbc</artifactId>
-      <scope>runtime</scope>
-    </dependency>`,
-  mssql: `    <dependency>
-      <groupId>com.microsoft.sqlserver</groupId>
-      <artifactId>mssql-jdbc</artifactId>
-      <scope>runtime</scope>
-    </dependency>`,
-  oracle: `    <dependency>
-      <groupId>com.oracle.database.jdbc</groupId>
-      <artifactId>ojdbc11</artifactId>
-      <scope>runtime</scope>
-    </dependency>`
+  mysql:      dependency('com.mysql', 'mysql-connector-j'),
+  postgresql: dependency('org.postgresql', 'postgresql'),
+  sqlite:     dependency('org.xerial', 'sqlite-jdbc', '3.50.3.0'),
+  mssql:      dependency('com.microsoft.sqlserver', 'mssql-jdbc'),
+  oracle:     dependency('com.oracle.database.jdbc', 'ojdbc11', '23.9.0.25.07')
 };
 
 const JAVA_SPRING_JDBC_DEP = `    <dependency>
       <groupId>org.springframework.boot</groupId>
       <artifactId>spring-boot-starter-jdbc</artifactId>
     </dependency>`;
-
-function buildJavaDbProps(dbConfig) {
-  const d = dbConfig;
-  let url;
-  switch (d.type) {
-    case 'mysql':
-      url = `jdbc:mysql://${d.host||'localhost'}:${d.port||3306}/${d.database||'mydb'}?useSSL=false&serverTimezone=UTC`;
-      break;
-    case 'postgresql':
-      url = `jdbc:postgresql://${d.host||'localhost'}:${d.port||5432}/${d.database||'mydb'}`;
-      break;
-    case 'sqlite':
-      url = `jdbc:sqlite:${(d.filePath||'./database.db').replace(/\\/g,'/')}`;
-      break;
-    case 'mssql':
-      url = `jdbc:sqlserver://${d.host||'localhost'}:${d.port||1433};databaseName=${d.database||'mydb'};trustServerCertificate=true`;
-      break;
-    case 'oracle':
-      url = `jdbc:oracle:thin:@${d.host||'localhost'}:${d.port||1521}:${d.serviceName||'XEPDB1'}`;
-      break;
-    default:
-      url = '';
-  }
-  const lines = [`spring.datasource.url=${url}`];
-  if (d.type !== 'sqlite') {
-    lines.push(`spring.datasource.username=${d.username||''}`);
-    lines.push(`spring.datasource.password=${d.password||''}`);
-  }
-  return lines.join('\n');
-}
-
-function buildJavaDbController(resource, endpoints, dbConfig, basePackage, cfg) {
-  const { tableName, pkCol, nonPkCols } = getTableMeta(endpoints, resource);
-  const ctrl = toPascal(resource);
-  const controllerPkg = `${basePackage}.controller`;
-  const jakartaPrefix = cfg.jakartaImport ? 'jakarta' : 'javax';
-
-  let out = `package ${controllerPkg};\n\n`;
-  out += `import org.springframework.web.bind.annotation.*;\n`;
-  out += `import org.springframework.beans.factory.annotation.Autowired;\n`;
-  out += `import org.springframework.http.ResponseEntity;\n`;
-  out += `import org.springframework.jdbc.core.JdbcTemplate;\n`;
-  out += `import java.util.List;\nimport java.util.Map;\n\n`;
-  out += `@RestController\n@RequestMapping("/${resource}")\npublic class ${ctrl}Controller {\n\n`;
-  out += `    @Autowired\n    private JdbcTemplate jdbc;\n\n`;
-
-  for (const ep of endpoints) {
-    const action = toActionName(ep.method, ep.path);
-    const subPath = toSpringPath(ep.path.replace(new RegExp(`^/?${resource}`), '') || '');
-    const httpAnn = httpAnnotation(ep.method);
-    const routeAttr = subPath ? `("${subPath}")` : '';
-    const isByIdPath = ep.path.includes(':');
-    const method = ep.method.toUpperCase();
-
-    if (ep.description) out += `    // ${ep.description}\n`;
-    out += `    ${httpAnn}${routeAttr}\n`;
-
-    const pkParam = isByIdPath ? `@PathVariable ${toJavaType('int')} ${pkCol}` : '';
-    let bodyParams = '';
-    if (['POST', 'PUT', 'PATCH'].includes(method) && nonPkCols.length > 0) {
-      bodyParams = nonPkCols.map(c => `@RequestParam(required=false) String ${c.name}`).join(', ');
-    }
-    const allParams = [pkParam, bodyParams].filter(Boolean).join(', ');
-
-    out += `    public ResponseEntity<?> ${action}(${allParams}) {\n`;
-
-    if (method === 'GET' && !isByIdPath) {
-      out += `        List<Map<String, Object>> rows = jdbc.queryForList("SELECT * FROM ${tableName}");\n`;
-      out += `        return ResponseEntity.ok(rows);\n`;
-    } else if (method === 'GET') {
-      out += `        List<Map<String, Object>> rows = jdbc.queryForList("SELECT * FROM ${tableName} WHERE ${pkCol} = ?", ${pkCol});\n`;
-      out += `        if (rows.isEmpty()) return ResponseEntity.notFound().build();\n`;
-      out += `        return ResponseEntity.ok(rows.get(0));\n`;
-    } else if (method === 'POST') {
-      if (nonPkCols.length > 0) {
-        const cols = nonPkCols.map(c=>c.name).join(', ');
-        const ph = nonPkCols.map(()=>'?').join(', ');
-        const vals = nonPkCols.map(c=>c.name).join(', ');
-        out += `        jdbc.update("INSERT INTO ${tableName} (${cols}) VALUES (${ph})", ${vals});\n`;
-        out += `        return ResponseEntity.status(201).body(java.util.Map.of(${nonPkCols.slice(0,10).map(c=>`"${c.name}", ${c.name}`).join(', ')}));\n`;
-      } else {
-        out += `        return ResponseEntity.status(201).body(java.util.Map.of("message", "Created"));\n`;
-      }
-    } else if (method === 'PUT' || method === 'PATCH') {
-      if (nonPkCols.length > 0) {
-        const set = nonPkCols.map(c=>`${c.name} = ?`).join(', ');
-        const vals = nonPkCols.map(c=>c.name).join(', ');
-        out += `        jdbc.update("UPDATE ${tableName} SET ${set} WHERE ${pkCol} = ?", ${vals}, ${pkCol});\n`;
-        out += `        return ResponseEntity.ok(java.util.Map.of("${pkCol}", ${pkCol}));\n`;
-      } else {
-        out += `        return ResponseEntity.ok(java.util.Map.of("message", "Updated"));\n`;
-      }
-    } else if (method === 'DELETE') {
-      out += `        jdbc.update("DELETE FROM ${tableName} WHERE ${pkCol} = ?", ${pkCol});\n`;
-      out += `        return ResponseEntity.ok(java.util.Map.of("message", "Deleted"));\n`;
-    }
-
-    out += `    }\n\n`;
-  }
-
-  out += `}\n`;
-  return out;
-}
 
 // ─── pom.xml ──────────────────────────────────────────────────────────────────
 
@@ -288,6 +203,8 @@ function buildPom(groupId, artifactId, cfg, dbConfig) {
 
   <properties>
     <java.version>${cfg.javaVersion}</java.version>
+    <!-- Patched releases ahead of the versions the Spring Boot parent pins. -->
+${Object.entries(cfg.securityOverrides).map(([name, version]) => `    <${name}>${version}</${name}>`).join('\n')}
   </properties>
 
   <dependencies>
@@ -297,8 +214,8 @@ function buildPom(groupId, artifactId, cfg, dbConfig) {
     </dependency>
     <dependency>
       <groupId>org.springdoc</groupId>
-      <artifactId>springdoc-openapi-starter-webmvc-ui</artifactId>
-      <version>${cfg.springBootVersion.startsWith('3') ? '2.3.0' : '1.7.0'}</version>
+      <artifactId>${cfg.jakartaImport ? 'springdoc-openapi-starter-webmvc-ui' : 'springdoc-openapi-ui'}</artifactId>
+      <version>${cfg.springBootVersion.startsWith('3') ? '2.8.17' : '1.8.0'}</version>
     </dependency>
     ${dbConfig ? JAVA_SPRING_JDBC_DEP + '\n    ' + (JAVA_DB_DEPS[dbConfig.type] || '') : ''}
     <dependency>
@@ -320,6 +237,12 @@ function buildPom(groupId, artifactId, cfg, dbConfig) {
 `;
 }
 
+function buildDbStub(ep, action) {
+  const params = pathParams(ep.path).map(p => `@PathVariable("${p}") String ${p}`).join(', ');
+  return `    public ResponseEntity<?> ${action}(${params}) {\n        // TODO: implement logic\n` +
+    `        return ResponseEntity.ok(${buildReturnMap(ep.responseSchema)});\n    }\n`;
+}
+
 // ─── Main builder ─────────────────────────────────────────────────────────────
 
 function buildJavaFiles(apis, projectName, version = 'springboot3', dbConfig = null) {
@@ -328,7 +251,8 @@ function buildJavaFiles(apis, projectName, version = 'springboot3', dbConfig = n
   const groups = groupByResource(apis);
 
   const artifactId = projectName.toLowerCase().replace(/[^a-z0-9\-]/g, '-');
-  const groupId = `com.${toPackageName(projectName)}`;
+  const packageName = toPackageName(projectName);
+  const groupId = `com.${JAVA_KEYWORDS.has(packageName) ? packageName + 'app' : packageName}`;
   const basePackage = `${groupId}`;
   const basePath = `src/main/java/${basePackage.replace(/\./g, '/')}`;
 
@@ -351,6 +275,10 @@ public class Application {
 
   // ── application.properties ──
   const dbProps = dbConfig ? '\n' + buildJavaDbProps(dbConfig) : '';
+  if (dbConfig) {
+    files[`${basePath}/security/ApiKeyFilter.java`] = buildApiKeyFilter(basePackage, cfg);
+    files['.gitignore'] = 'target/\n.env\n';
+  }
   files['src/main/resources/application.properties'] = `# Generated by API Generator — ${cfg.label}
 server.port=8080
 spring.application.name=${projectName}
@@ -375,6 +303,12 @@ mvn spring-boot:run
 \`\`\`
 
 Swagger UI: http://localhost:8080/swagger-ui.html
+${dbConfig ? `
+## Security
+
+- Set \`DB_PASSWORD\` in the environment; it is not stored in the project.
+- Set \`API_KEY\` and send it as \`X-API-Key\`. While empty, only local requests are accepted.
+` : ''}
 
 ## Endpoints
 
@@ -389,15 +323,21 @@ ${apis.map(api => `### ${api.method} \`${api.path}\`\n${api.description ? `> ${a
     const modelPath = `${basePath}/model`;
     const hasTableEndpoint = endpoints.some(ep => ep.tableName);
 
+    const usedNames = new Set();
+    const actions = endpoints.map(ep => uniqueName(toActionName(ep.method, ep.path), usedNames));
+    // All models share one package, so class names carry the resource.
+    const models = actions.map(action => ctrl + toPascal(action));
+
     // Use JdbcTemplate controller if dbConfig + table endpoints
     if (dbConfig && hasTableEndpoint) {
-      files[`${controllerPath}/${ctrl}Controller.java`] = buildJavaDbController(resource, endpoints, dbConfig, basePackage, cfg);
+      files[`${controllerPath}/${ctrl}Controller.java`] =
+        buildJavaDbController(resource, endpoints, dbConfig, basePackage, ctrl, actions, buildDbStub);
       continue;
     }
 
     // ── Model POJOs ──
-    endpoints.forEach(ep => {
-      const action = toPascal(toActionName(ep.method, ep.path));
+    endpoints.forEach((ep, i) => {
+      const action = models[i];
 
       // Request model
       if (ep.requestSchema && Object.keys(ep.requestSchema).length > 0) {
@@ -435,8 +375,8 @@ ${gettersSetters}
       'import org.springframework.http.ResponseEntity;'
     ]);
 
-    endpoints.forEach(ep => {
-      const action = toPascal(toActionName(ep.method, ep.path));
+    endpoints.forEach((ep, i) => {
+      const action = models[i];
       if (ep.requestSchema && Object.keys(ep.requestSchema).length > 0)
         importLines.add(`import ${modelPkg}.${action}Request;`);
       if (ep.responseSchema && Object.keys(ep.responseSchema).length > 0)
@@ -453,16 +393,16 @@ public class ${ctrl}Controller {
 
 `;
 
-    endpoints.forEach(ep => {
-      const action = toActionName(ep.method, ep.path);
-      const actionPascal = toPascal(action);
-      const subPath = toSpringPath(ep.path.replace(new RegExp(`^/?${resource}`), '') || '');
-      const pathParams = (ep.path.match(/:(\w+)/g) || []).map(p => `@PathVariable String ${p.slice(1)}`);
+    endpoints.forEach((ep, i) => {
+      const action = actions[i];
+      const modelName = models[i];
+      const subPath = toSpringPath(subPathOf(ep.path, resource));
+      const routeParams = pathParams(ep.path).map(p => `@PathVariable("${p}") String ${p}`);
       const hasBody = ['POST', 'PUT', 'PATCH'].includes(ep.method) &&
                       ep.requestSchema && Object.keys(ep.requestSchema).length > 0;
       const params = [
-        ...pathParams,
-        hasBody ? `@RequestBody ${actionPascal}Request body` : null
+        ...routeParams,
+        hasBody ? `@RequestBody ${modelName}Request body` : null
       ].filter(Boolean).join(', ');
 
       const httpAnn = httpAnnotation(ep.method);

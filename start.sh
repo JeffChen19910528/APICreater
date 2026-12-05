@@ -10,7 +10,7 @@ cd "$SCRIPT_DIR"
 if ! command -v node &> /dev/null; then
     echo ""
     echo "  [錯誤] 找不到 Node.js！"
-    echo "  請至 https://nodejs.org 下載並安裝 Node.js v18 以上版本"
+    echo "  請至 https://nodejs.org 下載並安裝 Node.js v22.12 以上版本"
     echo ""
     # macOS：顯示 GUI 提示
     if [[ "$OSTYPE" == "darwin"* ]]; then

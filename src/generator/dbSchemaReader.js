@@ -52,36 +52,47 @@ module.exports.mapMssqlType = mapMssqlType;
 module.exports.mapOracleType = mapOracleType;
 
 // ─── Schema Readers ───────────────────────────────────────────────────────────
+// Each reader fetches every column of every table in a constant number of
+// queries (never one query per table) and groups the rows in a single pass.
+
+const { isLocalHost } = require('./validate');
+
+function groupColumns(rows, toColumn) {
+  const tables = new Map();
+  for (const row of rows) {
+    const [tableName, column] = toColumn(row);
+    let columns = tables.get(tableName);
+    if (!columns) tables.set(tableName, columns = []);
+    columns.push(column);
+  }
+  return Object.fromEntries(tables);
+}
 
 async function getMysqlSchema({ host, port, database, username, password }) {
   const mysql = require('mysql2/promise');
   const conn = await mysql.createConnection({
     host, port: port || 3306, user: username, password, database,
-    connectTimeout: 10000
+    connectTimeout: 10000,
+    // MySQL 8 password exchange without TLS; only safe against a local server.
+    allowPublicKeyRetrieval: isLocalHost(host)
   });
   try {
-    const [tables] = await conn.query(
-      `SELECT TABLE_NAME FROM information_schema.TABLES
-       WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'BASE TABLE'`,
+    const [rows] = await conn.query(
+      `SELECT c.TABLE_NAME AS t, c.COLUMN_NAME AS n, c.DATA_TYPE AS d,
+              c.IS_NULLABLE AS u, c.COLUMN_KEY AS k
+       FROM information_schema.COLUMNS c
+       JOIN information_schema.TABLES tb
+         ON tb.TABLE_SCHEMA = c.TABLE_SCHEMA AND tb.TABLE_NAME = c.TABLE_NAME
+       WHERE c.TABLE_SCHEMA = ? AND tb.TABLE_TYPE = 'BASE TABLE'
+       ORDER BY c.TABLE_NAME, c.ORDINAL_POSITION`,
       [database]
     );
-    const schema = {};
-    for (const { TABLE_NAME } of tables) {
-      const [cols] = await conn.query(
-        `SELECT COLUMN_NAME, DATA_TYPE, IS_NULLABLE, COLUMN_KEY
-         FROM information_schema.COLUMNS
-         WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
-         ORDER BY ORDINAL_POSITION`,
-        [database, TABLE_NAME]
-      );
-      schema[TABLE_NAME] = cols.map(c => ({
-        name: c.COLUMN_NAME,
-        type: mapMysqlType(c.DATA_TYPE),
-        nullable: c.IS_NULLABLE === 'YES',
-        primaryKey: c.COLUMN_KEY === 'PRI'
-      }));
-    }
-    return schema;
+    return groupColumns(rows, r => [r.t, {
+      name: r.n,
+      type: mapMysqlType(r.d),
+      nullable: r.u === 'YES',
+      primaryKey: r.k === 'PRI'
+    }]);
   } finally {
     await conn.end();
   }
@@ -95,34 +106,28 @@ async function getPostgresSchema({ host, port, database, username, password }) {
   });
   await client.connect();
   try {
-    const tablesRes = await client.query(`
-      SELECT table_name FROM information_schema.tables
-      WHERE table_schema = 'public' AND table_type = 'BASE TABLE'
+    // pg_catalog is used directly: the information_schema constraint views
+    // become very slow on databases with many tables.
+    const { rows } = await client.query(`
+      SELECT c.relname AS t, a.attname AS n,
+             format_type(COALESCE(NULLIF(ty.typbasetype, 0), a.atttypid), NULL) AS d,
+             NOT a.attnotnull AS u,
+             COALESCE(a.attnum = ANY (i.indkey), false) AS k
+      FROM pg_catalog.pg_class c
+      JOIN pg_catalog.pg_namespace ns ON ns.oid = c.relnamespace
+      JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+      JOIN pg_catalog.pg_type ty ON ty.oid = a.atttypid
+      LEFT JOIN pg_catalog.pg_index i ON i.indrelid = c.oid AND i.indisprimary
+      WHERE ns.nspname = 'public' AND c.relkind IN ('r', 'p')
+        AND has_any_column_privilege(c.oid, 'SELECT, INSERT, UPDATE, REFERENCES')
+      ORDER BY c.relname, a.attnum
     `);
-    const schema = {};
-    for (const { table_name } of tablesRes.rows) {
-      const colsRes = await client.query(`
-        SELECT c.column_name, c.data_type, c.is_nullable,
-          CASE WHEN pk.column_name IS NOT NULL THEN true ELSE false END AS is_pk
-        FROM information_schema.columns c
-        LEFT JOIN (
-          SELECT ku.column_name
-          FROM information_schema.table_constraints tc
-          JOIN information_schema.key_column_usage ku
-            ON tc.constraint_name = ku.constraint_name AND tc.table_name = ku.table_name
-          WHERE tc.constraint_type = 'PRIMARY KEY' AND tc.table_name = $1 AND tc.table_schema = 'public'
-        ) pk ON c.column_name = pk.column_name
-        WHERE c.table_name = $1 AND c.table_schema = 'public'
-        ORDER BY c.ordinal_position
-      `, [table_name]);
-      schema[table_name] = colsRes.rows.map(c => ({
-        name: c.column_name,
-        type: mapPostgresType(c.data_type),
-        nullable: c.is_nullable === 'YES',
-        primaryKey: c.is_pk
-      }));
-    }
-    return schema;
+    return groupColumns(rows, r => [r.t, {
+      name: r.n,
+      type: mapPostgresType(r.d.endsWith('[]') ? 'array' : r.d),
+      nullable: r.u,
+      primaryKey: r.k
+    }]);
   } finally {
     await client.end();
   }
@@ -130,22 +135,20 @@ async function getPostgresSchema({ host, port, database, username, password }) {
 
 function getSqliteSchema({ filePath }) {
   const Database = require('better-sqlite3');
-  const db = new Database(filePath, { readonly: true });
+  const db = new Database(filePath, { readonly: true, fileMustExist: true });
   try {
-    const tables = db.prepare(
-      `SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'`
+    const rows = db.prepare(
+      `SELECT m.name AS t, p.name AS n, p.type AS d, p."notnull" AS u, p.pk AS k
+       FROM sqlite_master m JOIN pragma_table_info(m.name) p
+       WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite_%'
+       ORDER BY m.name, p.cid`
     ).all();
-    const schema = {};
-    for (const { name } of tables) {
-      const cols = db.prepare(`PRAGMA table_info("${name}")`).all();
-      schema[name] = cols.map(c => ({
-        name: c.name,
-        type: mapSqliteType(c.type),
-        nullable: !c.notnull,
-        primaryKey: c.pk === 1
-      }));
-    }
-    return schema;
+    return groupColumns(rows, r => [r.t, {
+      name: r.n,
+      type: mapSqliteType(r.d),
+      nullable: !r.u,
+      primaryKey: r.k > 0
+    }]);
   } finally {
     db.close();
   }
@@ -153,44 +156,42 @@ function getSqliteSchema({ filePath }) {
 
 async function getMssqlSchema({ host, port, database, username, password }) {
   const sql = require('mssql');
-  const pool = await sql.connect({
+  const pool = await new sql.ConnectionPool({
     server: host,
     port: port || 1433,
     user: username,
     password,
     database,
-    options: { encrypt: false, trustServerCertificate: true },
+    // Certificate validation is skipped only for a local server.
+    options: { encrypt: true, trustServerCertificate: isLocalHost(host) },
     connectionTimeout: 10000
-  });
+  }).connect();
   try {
-    const tablesRes = await pool.request().query(`
-      SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES
-      WHERE TABLE_TYPE = 'BASE TABLE' AND TABLE_CATALOG = '${database.replace(/'/g, "''")}'
-    `);
-    const schema = {};
-    for (const { TABLE_NAME } of tablesRes.recordset) {
-      const safe = TABLE_NAME.replace(/'/g, "''");
-      const colsRes = await pool.request().query(`
-        SELECT c.COLUMN_NAME, c.DATA_TYPE, c.IS_NULLABLE,
-          CASE WHEN pk.COLUMN_NAME IS NOT NULL THEN 1 ELSE 0 END AS IS_PK
+    const result = await pool.request()
+      .input('db', sql.NVarChar, database)
+      .query(`
+        SELECT c.TABLE_NAME AS t, c.COLUMN_NAME AS n, c.DATA_TYPE AS d, c.IS_NULLABLE AS u,
+               CASE WHEN pk.COLUMN_NAME IS NOT NULL THEN 1 ELSE 0 END AS k
         FROM INFORMATION_SCHEMA.COLUMNS c
+        JOIN INFORMATION_SCHEMA.TABLES tb
+          ON tb.TABLE_SCHEMA = c.TABLE_SCHEMA AND tb.TABLE_NAME = c.TABLE_NAME
         LEFT JOIN (
-          SELECT ku.COLUMN_NAME
+          SELECT ku.TABLE_SCHEMA, ku.TABLE_NAME, ku.COLUMN_NAME
           FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS tc
-          JOIN INFORMATION_SCHEMA.KEY_COLUMN_USAGE ku ON tc.CONSTRAINT_NAME = ku.CONSTRAINT_NAME
-          WHERE tc.CONSTRAINT_TYPE = 'PRIMARY KEY' AND tc.TABLE_NAME = '${safe}'
-        ) pk ON c.COLUMN_NAME = pk.COLUMN_NAME
-        WHERE c.TABLE_NAME = '${safe}'
-        ORDER BY c.ORDINAL_POSITION
+          JOIN INFORMATION_SCHEMA.KEY_COLUMN_USAGE ku
+            ON ku.CONSTRAINT_SCHEMA = tc.CONSTRAINT_SCHEMA AND ku.CONSTRAINT_NAME = tc.CONSTRAINT_NAME
+          WHERE tc.CONSTRAINT_TYPE = 'PRIMARY KEY'
+        ) pk ON pk.TABLE_SCHEMA = c.TABLE_SCHEMA AND pk.TABLE_NAME = c.TABLE_NAME
+            AND pk.COLUMN_NAME = c.COLUMN_NAME
+        WHERE tb.TABLE_TYPE = 'BASE TABLE' AND tb.TABLE_CATALOG = @db
+        ORDER BY c.TABLE_NAME, c.ORDINAL_POSITION
       `);
-      schema[TABLE_NAME] = colsRes.recordset.map(c => ({
-        name: c.COLUMN_NAME,
-        type: mapMssqlType(c.DATA_TYPE),
-        nullable: c.IS_NULLABLE === 'YES',
-        primaryKey: c.IS_PK === 1
-      }));
-    }
-    return schema;
+    return groupColumns(result.recordset, r => [r.t, {
+      name: r.n,
+      type: mapMssqlType(r.d),
+      nullable: r.u === 'YES',
+      primaryKey: r.k === 1
+    }]);
   } finally {
     await pool.close();
   }
@@ -202,33 +203,28 @@ async function getOracleSchema({ host, port, serviceName, username, password }) 
   const conn = await oracledb.getConnection({ user: username, password, connectString });
   try {
     const owner = username.toUpperCase();
-    const tablesRes = await conn.execute(
-      `SELECT table_name FROM all_tables WHERE owner = :owner ORDER BY table_name`,
+    const keys = await conn.execute(
+      `SELECT acc.table_name, acc.column_name
+       FROM all_constraints c
+       JOIN all_cons_columns acc ON c.constraint_name = acc.constraint_name AND c.owner = acc.owner
+       WHERE c.constraint_type = 'P' AND c.owner = :owner`,
       [owner]
     );
-    const schema = {};
-    for (const [tableName] of tablesRes.rows) {
-      const colsRes = await conn.execute(`
-        SELECT ac.column_name, ac.data_type, ac.nullable,
-          CASE WHEN pk.column_name IS NOT NULL THEN 1 ELSE 0 END AS is_pk
-        FROM all_tab_columns ac
-        LEFT JOIN (
-          SELECT acc.column_name
-          FROM all_constraints c
-          JOIN all_cons_columns acc ON c.constraint_name = acc.constraint_name AND c.owner = acc.owner
-          WHERE c.constraint_type = 'P' AND c.table_name = :tname AND c.owner = :owner
-        ) pk ON ac.column_name = pk.column_name
-        WHERE ac.table_name = :tname AND ac.owner = :owner
-        ORDER BY ac.column_id
-      `, { tname: tableName, owner });
-      schema[tableName] = colsRes.rows.map(([colName, dataType, nullable, isPk]) => ({
-        name: colName.toLowerCase(),
-        type: mapOracleType(dataType),
-        nullable: nullable === 'Y',
-        primaryKey: isPk === 1
-      }));
-    }
-    return schema;
+    const primary = new Set(keys.rows.map(([table, column]) => `${table}.${column}`));
+    const columns = await conn.execute(
+      `SELECT ac.table_name, ac.column_name, ac.data_type, ac.nullable
+       FROM all_tab_columns ac
+       JOIN all_tables t ON t.owner = ac.owner AND t.table_name = ac.table_name
+       WHERE ac.owner = :owner
+       ORDER BY ac.table_name, ac.column_id`,
+      [owner]
+    );
+    return groupColumns(columns.rows, ([table, column, dataType, nullable]) => [table, {
+      name: column.toLowerCase(),
+      type: mapOracleType(dataType),
+      nullable: nullable === 'Y',
+      primaryKey: primary.has(`${table}.${column}`)
+    }]);
   } finally {
     await conn.close();
   }

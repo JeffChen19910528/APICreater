@@ -13,33 +13,34 @@
     "test:integration": "node --test tests/integration.test.js",
     "test:database": "node --test tests/database.test.js",
     "start": "electron .",
-    "dev": "concurrently \"cross-env BROWSER=none react-scripts start\" \"wait-on http://localhost:3000 && electron .\"",
-    "build:react": "react-scripts build",
+    "dev": "concurrently \"node scripts/build.js --dev\" \"wait-on http-get://127.0.0.1:3000 && cross-env ELECTRON_DEV=true electron .\"",
+    "build:react": "node scripts/build.js",
     "build": "npm run build:react && electron-builder",
-    "test": "react-scripts test"
+    "test": "node tests/run-tests.js",
+    "test:security": "node --test tests/security.test.js",
+    "test:java": "node --test tests/java.test.js"
   },
   "keywords": [],
   "author": "",
   "license": "MIT",
   "dependencies": {
-    "archiver": "^7.0.1",
-    "mssql": "^11.0.1",
-    "mysql2": "^3.11.0",
-    "pg": "^8.13.0",
-    "react": "^18.3.1",
-    "react-dom": "^18.3.1",
-    "react-scripts": "5.0.1"
+    "mssql": "^12.8.4",
+    "mysql2": "^3.26.1",
+    "pg": "^8.23.1"
   },
   "optionalDependencies": {
-    "better-sqlite3": "^11.5.0",
-    "oracledb": "^6.7.0"
+    "better-sqlite3": "^13.2.0",
+    "oracledb": "^6.10.0"
   },
   "devDependencies": {
-    "concurrently": "^9.1.2",
-    "cross-env": "^7.0.3",
-    "electron": "^33.3.1",
-    "electron-builder": "^25.1.8",
-    "wait-on": "^8.0.1"
+    "concurrently": "^10.1.0",
+    "cross-env": "^10.1.0",
+    "electron": "^45.6.1",
+    "electron-builder": "^26.18.0",
+    "esbuild": "^0.28.2",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "wait-on": "^9.5.1"
   },
   "build": {
     "appId": "com.apicreateer.desktop",
@@ -60,8 +61,19 @@
       "target": "dmg"
     }
   },
-  "browserslist": {
-    "production": [">0.2%", "not dead", "not op_mini all"],
-    "development": ["last 1 chrome version", "last 1 firefox version", "last 1 safari version"]
+  "engines": {
+    "node": ">=22.12"
+  },
+  "overrides": {
+    "@electron/asar": "^4.3.4",
+    "@electron/universal": {
+      "minimatch": "^11.0.10"
+    },
+    "temp": {
+      "rimraf": "^6.1.4"
+    },
+    "app-builder-lib": {
+      "minimatch": "^11.0.10"
+    }
   }
 }

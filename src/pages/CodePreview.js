@@ -1,86 +1,7 @@
-import React, { useState, useEffect } from 'react';
+import React, { useMemo, useState } from 'react';
 import { buildFiles } from '../generator/buildFiles';
+import { highlight } from '../utils/highlight';
 import './CodePreview.css';
-
-const isElectron = () => typeof window !== 'undefined' && window.electronAPI;
-
-// ─── Syntax Highlighters ──────────────────────────────────────────────────────
-
-function escapeHtml(code) {
-  return code.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-}
-
-function highlightJS(code) {
-  if (!code) return '';
-  return escapeHtml(code)
-    .replace(/(\/\/[^\n]*)/g, '<span class="hl-comment">$1</span>')
-    .replace(/\b(const|let|var|function|require|module|exports|return|if|else|for|async|await|new)\b/g, '<span class="hl-kw">$1</span>')
-    .replace(/('(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")/g, '<span class="hl-str">$1</span>')
-    .replace(/\b(\d+\.?\d*)\b/g, '<span class="hl-num">$1</span>');
-}
-
-function highlightPython(code) {
-  if (!code) return '';
-  return escapeHtml(code)
-    .replace(/(#[^\n]*)/g, '<span class="hl-comment">$1</span>')
-    .replace(/\b(from|import|def|class|return|if|else|elif|for|in|async|await|True|False|None|with|as)\b/g, '<span class="hl-kw">$1</span>')
-    .replace(/(@\w+)/g, '<span class="hl-decorator">$1</span>')
-    .replace(/\b(str|int|float|bool|list|dict|Any|Optional|List|BaseModel)\b/g, '<span class="hl-type">$1</span>')
-    .replace(/("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')/g, '<span class="hl-str">$1</span>')
-    .replace(/\b(\d+\.?\d*)\b/g, '<span class="hl-num">$1</span>');
-}
-
-function highlightCsharp(code) {
-  if (!code) return '';
-  return escapeHtml(code)
-    .replace(/(\/\/[^\n]*)/g, '<span class="hl-comment">$1</span>')
-    .replace(/\b(using|namespace|class|public|private|protected|static|void|var|new|return|if|else|string|int|bool|double|object|null)\b/g, '<span class="hl-kw">$1</span>')
-    .replace(/(\[[A-Za-z]+[^\]]*\])/g, '<span class="hl-decorator">$1</span>')
-    .replace(/\b(IActionResult|ControllerBase|ApiController|FromBody|FromRoute|Ok|NotFound|BadRequest)\b/g, '<span class="hl-type">$1</span>')
-    .replace(/("(?:[^"\\]|\\.)*")/g, '<span class="hl-str">$1</span>')
-    .replace(/\b(\d+\.?\d*)\b/g, '<span class="hl-num">$1</span>');
-}
-
-function highlightJava(code) {
-  if (!code) return '';
-  return escapeHtml(code)
-    .replace(/(\/\/[^\n]*)/g, '<span class="hl-comment">$1</span>')
-    .replace(/\b(package|import|public|private|protected|class|interface|extends|implements|new|return|if|else|for|while|void|static|final|null|true|false|this|super|throws|throw)\b/g, '<span class="hl-kw">$1</span>')
-    .replace(/(@\w+)/g, '<span class="hl-decorator">$1</span>')
-    .replace(/\b(String|Integer|Double|Boolean|Object|List|Map|ResponseEntity|RestController|GetMapping|PostMapping|PutMapping|PatchMapping|DeleteMapping|RequestMapping|PathVariable|RequestBody|SpringApplication)\b/g, '<span class="hl-type">$1</span>')
-    .replace(/("(?:[^"\\]|\\.)*")/g, '<span class="hl-str">$1</span>')
-    .replace(/\b(\d+\.?\d*)\b/g, '<span class="hl-num">$1</span>');
-}
-
-function highlightJson(code) {
-  if (!code) return '';
-  return escapeHtml(code)
-    .replace(/("(?:[^"\\]|\\.)*")\s*:/g, '<span class="hl-key">$1</span>:')
-    .replace(/:\s*("(?:[^"\\]|\\.)*")/g, ': <span class="hl-str">$1</span>')
-    .replace(/\b(true|false|null)\b/g, '<span class="hl-kw">$1</span>')
-    .replace(/\b(\d+\.?\d*)\b/g, '<span class="hl-num">$1</span>');
-}
-
-function highlightXml(code) {
-  if (!code) return '';
-  return escapeHtml(code)
-    .replace(/(&lt;\/?[\w.]+)/g, '<span class="hl-kw">$1</span>')
-    .replace(/(&gt;)/g, '<span class="hl-kw">$1</span>')
-    .replace(/("(?:[^"\\]|\\.)*")/g, '<span class="hl-str">$1</span>');
-}
-
-function highlight(code, language, filename) {
-  if (!code) return '';
-  if (filename && filename.endsWith('.json')) return highlightJson(code);
-  if (filename && (filename.endsWith('.csproj') || filename.endsWith('.xml') || filename === 'pom.xml')) return highlightXml(code);
-  if (filename && filename.endsWith('.properties')) return highlightJson(code);
-  switch (language) {
-    case 'python': return highlightPython(code);
-    case 'csharp': return highlightCsharp(code);
-    case 'java':   return highlightJava(code);
-    default:       return highlightJS(code);
-  }
-}
 
 // ─── File Tree Groups ─────────────────────────────────────────────────────────
 
@@ -119,41 +40,24 @@ function getFileGroups(files, language) {
 // ─── Component ────────────────────────────────────────────────────────────────
 
 export default function CodePreview({ apis, projectName, language, version, dbConfig }) {
-  const [files, setFiles] = useState({});
-  const [selectedFile, setSelectedFile] = useState(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState(null);
+  const [selected, setSelected] = useState(null);
+  const [revision, setRevision] = useState(0);
 
-  const generatePreview = async () => {
-    if (!apis || apis.length === 0) {
-      setFiles({});
-      setError('尚無 API，請先在「API 設計器」新增 API。');
-      return;
-    }
-    setLoading(true);
-    setError(null);
+  // The builders are pure, so the preview runs in the renderer without IPC.
+  const { files, error } = useMemo(() => {
+    if (!apis || apis.length === 0) return { files: {}, error: '尚無 API，請先在「API 設計器」新增 API。' };
     try {
-      let preview;
-      if (isElectron()) {
-        const result = await window.electronAPI.previewCode({ apis, projectName, language, version, dbConfig });
-        if (!result.success) throw new Error(result.error);
-        preview = result.preview;
-      } else {
-        preview = buildFiles(apis, projectName, language, version, dbConfig);
-      }
-      setFiles(preview);
-      setSelectedFile(Object.keys(preview)[0] || null);
+      return { files: buildFiles(apis, projectName, language, version, dbConfig), error: null };
     } catch (e) {
-      setError(e.message);
-    } finally {
-      setLoading(false);
+      return { files: {}, error: e.message };
     }
-  };
+  }, [apis, projectName, language, version, dbConfig, revision]);
 
-  useEffect(() => {
-    generatePreview();
-    // eslint-disable-next-line
-  }, [apis, projectName, language, version, dbConfig]);
+  const selectedFile = files[selected] !== undefined ? selected : Object.keys(files)[0] || null;
+  const markup = useMemo(
+    () => (selectedFile ? highlight(files[selectedFile], language, selectedFile) : ''),
+    [files, selectedFile, language]
+  );
 
   const fileGroups = getFileGroups(files, language);
 
@@ -164,8 +68,8 @@ export default function CodePreview({ apis, projectName, language, version, dbCo
       <div className="preview-sidebar">
         <div className="preview-header">
           <span className="preview-title">程式碼預覽 <span className="lang-tag">{langLabel}</span></span>
-          <button className="refresh-btn" onClick={generatePreview} disabled={loading}>
-            {loading ? '載入...' : '重整'}
+          <button className="refresh-btn" onClick={() => setRevision(r => r + 1)}>
+            重整
           </button>
         </div>
         <div className="file-tree">
@@ -180,7 +84,7 @@ export default function CodePreview({ apis, projectName, language, version, dbCo
                     <button
                       key={f}
                       className={`file-item ${selectedFile === f ? 'active' : ''}`}
-                      onClick={() => setSelectedFile(f)}
+                      onClick={() => setSelected(f)}
                     >
                       <span className="file-icon">{fileIcon(f)}</span>
                       <span className="file-name">{f.split('/').pop()}</span>
@@ -202,7 +106,7 @@ export default function CodePreview({ apis, projectName, language, version, dbCo
             <div className="code-scroll">
               <pre
                 className="code-content"
-                dangerouslySetInnerHTML={{ __html: highlight(files[selectedFile], language, selectedFile) }}
+                dangerouslySetInnerHTML={{ __html: markup }}
               />
             </div>
           </>

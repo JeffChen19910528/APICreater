@@ -313,7 +313,7 @@ describe('generateDbController — MySQL', () => {
 
   it('GET 單筆: 應包含 WHERE pkCol = ? 與 404 處理', () => {
     const ctrl = generateDbController('users', endpoints, mysqlConfig);
-    assert.ok(ctrl.includes('WHERE id = ?'),   '應包含 WHERE 條件');
+    assert.ok(ctrl.includes('WHERE `id` = ?'),   '應包含 WHERE 條件');
     assert.ok(ctrl.includes('404'),            '應包含 404 回應');
   });
 
@@ -378,7 +378,7 @@ describe('generateDbController — SQLite', () => {
 
   it('應使用 db.prepare(...).all() 查詢全部', () => {
     const ctrl = generateDbController('users', endpoints, sqliteConfig);
-    assert.ok(ctrl.includes('.all()'), '應使用 .all()');
+    assert.ok(ctrl.includes('.all('), '應使用 .all()');
   });
 
   it('GET 單筆: 應使用 .get()', () => {

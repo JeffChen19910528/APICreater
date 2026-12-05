@@ -43,7 +43,7 @@ export const LANGUAGE_VERSIONS = {
   java: [
     {
       value: 'springboot3',
-      label: 'Spring Boot 3.2 (Java 17)',
+      label: 'Spring Boot 3.5 (Java 17)',
       description: 'Java 17+ · Jakarta EE，效能最佳，長期維護',
       badge: 'Latest',
       default: true

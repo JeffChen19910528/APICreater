@@ -3,7 +3,12 @@
 // browser (used by the in-app code preview) as well as required directly by
 // the Electron main process when writing a generated project to disk.
 
-const { groupByResource, getTableMeta } = require('./shared');
+const { groupByResource, subPathOf, uniqueName, PAGE_DEFAULT, PAGE_MAX } = require('./shared');
+const { toProjectName, validateDbConfig, normalizeApis } = require('./validate');
+const {
+  generateDbIndex, generateEnvFile, generateDbController,
+  generateSecurityMiddleware, generateRequestHelpers
+} = require('./nodeDbBuilder');
 const { buildPythonFiles } = require('./pythonBuilder');
 const { buildCsharpFiles } = require('./csharpBuilder');
 const { buildJavaFiles }   = require('./javaBuilder');
@@ -15,15 +20,26 @@ const { buildJavaFiles }   = require('./javaBuilder');
 
 function buildAppJs({ projectName, routes, withDb }) {
   const dotenv = withDb ? `require('dotenv').config();\n` : '';
+  const guard = withDb ? `const security = require('./middleware/security');\n` : '';
+  const parsers = withDb
+    ? `app.use(security);\napp.use(express.json({ limit: '100kb' }));`
+    : `app.use(express.json({ limit: '100kb' }));\napp.use(express.urlencoded({ extended: false, limit: '100kb' }));`;
   return `${dotenv}const express = require('express');
-const app = express();
+${guard}const app = express();
 const port = process.env.PORT || 3000;
 
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
+app.disable('x-powered-by');
+${parsers}
 
 // Routes
 ${routes}
+
+// Never send stack traces to clients.
+app.use((err, req, res, next) => {
+  const status = err.status >= 400 && err.status < 500 ? err.status : 500;
+  if (status === 500) console.error(err);
+  res.status(status).json({ error: status === 500 ? 'Internal Server Error' : 'Bad Request' });
+});
 
 app.listen(port, () => {
   console.log('${projectName} is running on port ' + port);
@@ -33,13 +49,13 @@ module.exports = app;
 `;
 }
 
-function buildRouteFile({ controllerName, endpoints }) {
+function buildRouteFile({ controllerName, resource, endpoints }) {
   const routeLines = endpoints.map(ep =>
     `router.${ep.method.toLowerCase()}('${ep.subPath}', ${controllerName}Controller.${ep.handlerName});`
   ).join('\n');
   return `const express = require('express');
 const router = express.Router();
-const ${controllerName}Controller = require('../controllers/${controllerName}Controller');
+const ${controllerName}Controller = require('../controllers/${resource}Controller');
 
 ${routeLines}
 
@@ -47,13 +63,15 @@ module.exports = router;
 `;
 }
 
-function buildControllerFile({ endpoints }) {
-  return endpoints.map(ep =>
-    `// ${ep.method} ${ep.fullPath}\nexports.${ep.handlerName} = (req, res) => {\n  // TODO: implement logic\n  res.json(${JSON.stringify(buildSampleResponse(ep.responseSchema), null, 2)});\n};`
-  ).join('\n\n') + '\n';
+function buildStubHandler(ep) {
+  return `// ${ep.method} ${ep.fullPath}\nexports.${ep.handlerName} = (req, res) => {\n  // TODO: implement logic\n  res.json(${JSON.stringify(buildSampleResponse(ep.responseSchema), null, 2)});\n};`;
 }
 
-function buildReadme({ projectName, apis, version }) {
+function buildControllerFile({ endpoints }) {
+  return endpoints.map(buildStubHandler).join('\n\n') + '\n';
+}
+
+function buildReadme({ projectName, apis, version, withDb }) {
   const endpointDocs = apis.map(api => {
     const desc = api.description ? `> ${api.description}\n` : '';
     return `### ${api.method} \`${api.path}\`\n${desc}**Request Schema:** \`\`\`json\n${JSON.stringify(api.requestSchema, null, 2)}\n\`\`\`\n\n**Response Schema:** \`\`\`json\n${JSON.stringify(api.responseSchema, null, 2)}\n\`\`\`\n`;
@@ -74,11 +92,24 @@ npm start
 
 - Node.js ${version === 'express5' ? 'v18+' : 'v14+'}
 
-## Endpoints
+${withDb ? DB_README : ''}## Endpoints
 
 ${endpointDocs}
 `;
 }
+
+const DB_README = `## Security
+
+- Set \`API_KEY\` in \`.env\` and send it as \`X-API-Key\` (or \`Authorization: Bearer\`).
+- While \`API_KEY\` is empty, only requests from this machine are accepted.
+- Use HTTPS (reverse proxy) when exposing the service.
+
+## Pagination
+
+List endpoints return at most ${PAGE_DEFAULT} rows by default (\`?limit=\`, max ${PAGE_MAX}).
+Prefer \`?after=<last id>\` over \`?offset=\` for deep pages.
+
+`;
 
 // ─── Version-specific package.json configs ─────────────────────────────────────
 
@@ -98,7 +129,7 @@ const NODE_VERSION_CONFIG = {
 // ─── DB driver dependencies ───────────────────────────────────────────────────
 
 const DB_DEPENDENCIES = {
-  mysql:      { mysql2: '^3.11.0',         dotenv: '^16.4.5' },
+  mysql:      { mysql2: '^3.26.1',         dotenv: '^16.4.5' },
   postgresql: { pg: '^8.13.0',             dotenv: '^16.4.5' },
   sqlite:     { 'better-sqlite3': '^11.5.0', dotenv: '^16.4.5' },
   mssql:      { mssql: '^11.0.1',          dotenv: '^16.4.5' },
@@ -128,359 +159,21 @@ function buildSampleResponse(schema) {
 }
 
 function toHandlerName(method, path) {
-  const parts = path.replace(/^\//, '').split('/').map(p =>
-    p.startsWith(':') ? 'By' + p.slice(1).charAt(0).toUpperCase() + p.slice(2) : p
-  );
-  const suffix = parts.slice(1).map(p => p.charAt(0).toUpperCase() + p.slice(1)).join('');
-  return method.toLowerCase() + suffix;
+  const words = path.replace(/^\//, '').split('/').slice(1).map(p => {
+    const text = p.startsWith(':') ? 'by-' + p.slice(1) : p;
+    return text.split(/[-.]/).map(w => w.charAt(0).toUpperCase() + w.slice(1)).join('');
+  });
+  return method.toLowerCase() + words.join('');
 }
 
-// ─── DB: db/index.js generator ───────────────────────────────────────────────
+// Turn a resource segment such as `user-profiles` into a legal variable name.
+const toVariable = resource => resource.replace(/[^\p{L}\p{N}_]/gu, '_');
 
-function generateDbIndex(dbConfig) {
-  const d = dbConfig;
-  switch (d.type) {
-    case 'mysql':
-      return `const mysql = require('mysql2/promise');
-
-const pool = mysql.createPool({
-  host:     process.env.DB_HOST     || '${d.host || 'localhost'}',
-  port:     parseInt(process.env.DB_PORT) || ${d.port || 3306},
-  user:     process.env.DB_USER     || '${d.username || 'root'}',
-  password: process.env.DB_PASSWORD || '',
-  database: process.env.DB_NAME     || '${d.database || 'mydb'}',
-  waitForConnections: true,
-  connectionLimit: 10
-});
-
-module.exports = pool;
-`;
-
-    case 'postgresql':
-      return `const { Pool } = require('pg');
-
-const pool = new Pool({
-  host:     process.env.DB_HOST     || '${d.host || 'localhost'}',
-  port:     parseInt(process.env.DB_PORT) || ${d.port || 5432},
-  user:     process.env.DB_USER     || '${d.username || 'postgres'}',
-  password: process.env.DB_PASSWORD || '',
-  database: process.env.DB_NAME     || '${d.database || 'mydb'}'
-});
-
-module.exports = pool;
-`;
-
-    case 'sqlite':
-      return `const Database = require('better-sqlite3');
-const path = require('path');
-
-const db = new Database(path.resolve(process.env.DB_PATH || '${(d.filePath || './database.db').replace(/\\/g, '/')}'));
-db.pragma('journal_mode = WAL');
-
-module.exports = db;
-`;
-
-    case 'mssql':
-      return `const sql = require('mssql');
-
-const config = {
-  server:   process.env.DB_HOST     || '${d.host || 'localhost'}',
-  port:     parseInt(process.env.DB_PORT) || ${d.port || 1433},
-  user:     process.env.DB_USER     || '${d.username || 'sa'}',
-  password: process.env.DB_PASSWORD || '',
-  database: process.env.DB_NAME     || '${d.database || 'mydb'}',
-  options: {
-    encrypt: false,
-    trustServerCertificate: true
-  }
-};
-
-const poolPromise = sql.connect(config);
-
-module.exports = { sql, poolPromise };
-`;
-
-    case 'oracle':
-      return `const oracledb = require('oracledb');
-
-oracledb.outFormat = oracledb.OUT_FORMAT_OBJECT;
-
-const dbConfig = {
-  user:          process.env.DB_USER          || '${d.username || 'hr'}',
-  password:      process.env.DB_PASSWORD      || '',
-  connectString: process.env.DB_CONNECT_STRING || '${d.host || 'localhost'}:${d.port || 1521}/${d.serviceName || 'XEPDB1'}'
-};
-
-async function getConnection() {
-  return oracledb.getConnection(dbConfig);
-}
-
-module.exports = { getConnection, oracledb };
-`;
-
-    default:
-      return `// Unknown database type: ${d.type}\n`;
-  }
-}
-
-// ─── DB: .env generator ──────────────────────────────────────────────────────
-
-function generateEnvFile(dbConfig) {
-  const d = dbConfig;
-  const lines = ['# Database Configuration (do not commit this file)'];
-
-  if (d.type === 'sqlite') {
-    lines.push(`DB_PATH=${d.filePath || './database.db'}`);
-  } else if (d.type === 'oracle') {
-    lines.push(`DB_USER=${d.username || ''}`);
-    lines.push(`DB_PASSWORD=${d.password || ''}`);
-    lines.push(`DB_CONNECT_STRING=${d.host || 'localhost'}:${d.port || 1521}/${d.serviceName || 'XEPDB1'}`);
-  } else {
-    lines.push(`DB_HOST=${d.host || 'localhost'}`);
-    lines.push(`DB_PORT=${d.port || ''}`);
-    lines.push(`DB_NAME=${d.database || ''}`);
-    lines.push(`DB_USER=${d.username || ''}`);
-    lines.push(`DB_PASSWORD=${d.password || ''}`);
-  }
-
-  lines.push('', '# Server Configuration', 'PORT=3000');
-  return lines.join('\n');
-}
-
-// ─── DB: Controller generator ────────────────────────────────────────────────
-
-function generateDbController(resource, endpoints, dbConfig) {
-  const dbType = dbConfig.type;
-  const { tableName, pkCol, nonPkNames } = getTableMeta(endpoints, resource);
-
-  let out = '';
-
-  if (dbType === 'mysql' || dbType === 'postgresql') {
-    const isMySQL = dbType === 'mysql';
-    out += `const db = require('../db');\n\n`;
-
-    for (const ep of endpoints) {
-      const isByIdPath = ep.fullPath.includes(':');
-      const method = ep.method.toUpperCase();
-      out += `// ${method} ${ep.fullPath}\nexports.${ep.handlerName} = async (req, res) => {\n  try {\n`;
-
-      if (method === 'GET' && !isByIdPath) {
-        if (isMySQL) {
-          out += `    const [rows] = await db.query('SELECT * FROM \`${tableName}\`');\n`;
-        } else {
-          out += `    const { rows } = await db.query('SELECT * FROM "${tableName}"');\n`;
-        }
-        out += `    res.json(rows);\n`;
-      } else if (method === 'GET') {
-        if (isMySQL) {
-          out += `    const [rows] = await db.query('SELECT * FROM \`${tableName}\` WHERE ${pkCol} = ?', [req.params.${pkCol}]);\n`;
-          out += `    if (!rows.length) return res.status(404).json({ message: 'Not found' });\n`;
-          out += `    res.json(rows[0]);\n`;
-        } else {
-          out += `    const { rows } = await db.query('SELECT * FROM "${tableName}" WHERE ${pkCol} = $1', [req.params.${pkCol}]);\n`;
-          out += `    if (!rows.length) return res.status(404).json({ message: 'Not found' });\n`;
-          out += `    res.json(rows[0]);\n`;
-        }
-      } else if (method === 'POST') {
-        if (nonPkNames.length > 0) {
-          if (isMySQL) {
-            const cols = nonPkNames.map(c => `\`${c}\``).join(', ');
-            const ph = nonPkNames.map(() => '?').join(', ');
-            const vals = nonPkNames.join(', ');
-            out += `    const { ${vals} } = req.body;\n`;
-            out += `    const [result] = await db.query('INSERT INTO \`${tableName}\` (${cols}) VALUES (${ph})', [${vals}]);\n`;
-            out += `    res.status(201).json({ ${pkCol}: result.insertId, ${vals} });\n`;
-          } else {
-            const cols = nonPkNames.map(c => `"${c}"`).join(', ');
-            const ph = nonPkNames.map((_, i) => `$${i + 1}`).join(', ');
-            const vals = nonPkNames.join(', ');
-            out += `    const { ${vals} } = req.body;\n`;
-            out += `    const { rows } = await db.query('INSERT INTO "${tableName}" (${cols}) VALUES (${ph}) RETURNING *', [${vals}]);\n`;
-            out += `    res.status(201).json(rows[0]);\n`;
-          }
-        } else {
-          out += `    res.status(201).json({ message: 'Created' });\n`;
-        }
-      } else if (method === 'PUT' || method === 'PATCH') {
-        if (nonPkNames.length > 0) {
-          const vals = nonPkNames.join(', ');
-          if (isMySQL) {
-            const set = nonPkNames.map(c => `\`${c}\` = ?`).join(', ');
-            out += `    const { ${vals} } = req.body;\n`;
-            out += `    await db.query('UPDATE \`${tableName}\` SET ${set} WHERE ${pkCol} = ?', [${vals}, req.params.${pkCol}]);\n`;
-            out += `    res.json({ ${pkCol}: req.params.${pkCol}, ${vals} });\n`;
-          } else {
-            const set = nonPkNames.map((c, i) => `"${c}" = $${i + 1}`).join(', ');
-            out += `    const { ${vals} } = req.body;\n`;
-            out += `    await db.query('UPDATE "${tableName}" SET ${set} WHERE ${pkCol} = $${nonPkNames.length + 1}', [${vals}, req.params.${pkCol}]);\n`;
-            out += `    res.json({ ${pkCol}: req.params.${pkCol}, ${vals} });\n`;
-          }
-        } else {
-          out += `    res.json({ message: 'Updated' });\n`;
-        }
-      } else if (method === 'DELETE') {
-        if (isMySQL) {
-          out += `    await db.query('DELETE FROM \`${tableName}\` WHERE ${pkCol} = ?', [req.params.${pkCol}]);\n`;
-        } else {
-          out += `    await db.query('DELETE FROM "${tableName}" WHERE ${pkCol} = $1', [req.params.${pkCol}]);\n`;
-        }
-        out += `    res.json({ message: 'Deleted' });\n`;
-      }
-
-      out += `  } catch (err) {\n    res.status(500).json({ error: err.message });\n  }\n};\n\n`;
-    }
-
-  } else if (dbType === 'sqlite') {
-    out += `const db = require('../db');\n\n`;
-
-    for (const ep of endpoints) {
-      const isByIdPath = ep.fullPath.includes(':');
-      const method = ep.method.toUpperCase();
-      out += `// ${method} ${ep.fullPath}\nexports.${ep.handlerName} = (req, res) => {\n  try {\n`;
-
-      if (method === 'GET' && !isByIdPath) {
-        out += `    const rows = db.prepare('SELECT * FROM ${tableName}').all();\n`;
-        out += `    res.json(rows);\n`;
-      } else if (method === 'GET') {
-        out += `    const row = db.prepare('SELECT * FROM ${tableName} WHERE ${pkCol} = ?').get(req.params.${pkCol});\n`;
-        out += `    if (!row) return res.status(404).json({ message: 'Not found' });\n`;
-        out += `    res.json(row);\n`;
-      } else if (method === 'POST') {
-        if (nonPkNames.length > 0) {
-          const cols = nonPkNames.join(', ');
-          const ph = nonPkNames.map(() => '?').join(', ');
-          const vals = nonPkNames.join(', ');
-          out += `    const { ${vals} } = req.body;\n`;
-          out += `    const result = db.prepare('INSERT INTO ${tableName} (${cols}) VALUES (${ph})').run(${vals});\n`;
-          out += `    res.status(201).json({ ${pkCol}: result.lastInsertRowid, ${vals} });\n`;
-        } else {
-          out += `    res.status(201).json({ message: 'Created' });\n`;
-        }
-      } else if (method === 'PUT' || method === 'PATCH') {
-        if (nonPkNames.length > 0) {
-          const set = nonPkNames.map(c => `${c} = ?`).join(', ');
-          const vals = nonPkNames.join(', ');
-          out += `    const { ${vals} } = req.body;\n`;
-          out += `    db.prepare('UPDATE ${tableName} SET ${set} WHERE ${pkCol} = ?').run(${vals}, req.params.${pkCol});\n`;
-          out += `    res.json({ ${pkCol}: req.params.${pkCol}, ${vals} });\n`;
-        } else {
-          out += `    res.json({ message: 'Updated' });\n`;
-        }
-      } else if (method === 'DELETE') {
-        out += `    db.prepare('DELETE FROM ${tableName} WHERE ${pkCol} = ?').run(req.params.${pkCol});\n`;
-        out += `    res.json({ message: 'Deleted' });\n`;
-      }
-
-      out += `  } catch (err) {\n    res.status(500).json({ error: err.message });\n  }\n};\n\n`;
-    }
-
-  } else if (dbType === 'mssql') {
-    out += `const { sql, poolPromise } = require('../db');\n\n`;
-
-    for (const ep of endpoints) {
-      const isByIdPath = ep.fullPath.includes(':');
-      const method = ep.method.toUpperCase();
-      out += `// ${method} ${ep.fullPath}\nexports.${ep.handlerName} = async (req, res) => {\n  try {\n`;
-      out += `    const pool = await poolPromise;\n`;
-
-      if (method === 'GET' && !isByIdPath) {
-        out += `    const result = await pool.request().query('SELECT * FROM [${tableName}]');\n`;
-        out += `    res.json(result.recordset);\n`;
-      } else if (method === 'GET') {
-        out += `    const result = await pool.request()\n`;
-        out += `      .input('${pkCol}', sql.Int, req.params.${pkCol})\n`;
-        out += `      .query('SELECT * FROM [${tableName}] WHERE ${pkCol} = @${pkCol}');\n`;
-        out += `    if (!result.recordset.length) return res.status(404).json({ message: 'Not found' });\n`;
-        out += `    res.json(result.recordset[0]);\n`;
-      } else if (method === 'POST') {
-        if (nonPkNames.length > 0) {
-          const cols = nonPkNames.map(c => `[${c}]`).join(', ');
-          const ph = nonPkNames.map(c => `@${c}`).join(', ');
-          const vals = nonPkNames.join(', ');
-          out += `    const { ${vals} } = req.body;\n`;
-          out += `    const req2 = pool.request();\n`;
-          for (const c of nonPkNames) out += `    req2.input('${c}', ${c});\n`;
-          out += `    const result = await req2.query('INSERT INTO [${tableName}] (${cols}) OUTPUT INSERTED.* VALUES (${ph})');\n`;
-          out += `    res.status(201).json(result.recordset[0]);\n`;
-        } else {
-          out += `    res.status(201).json({ message: 'Created' });\n`;
-        }
-      } else if (method === 'PUT' || method === 'PATCH') {
-        if (nonPkNames.length > 0) {
-          const set = nonPkNames.map(c => `[${c}] = @${c}`).join(', ');
-          const vals = nonPkNames.join(', ');
-          out += `    const { ${vals} } = req.body;\n`;
-          out += `    const req2 = pool.request();\n`;
-          for (const c of nonPkNames) out += `    req2.input('${c}', ${c});\n`;
-          out += `    req2.input('${pkCol}', sql.Int, req.params.${pkCol});\n`;
-          out += `    await req2.query('UPDATE [${tableName}] SET ${set} WHERE ${pkCol} = @${pkCol}');\n`;
-          out += `    res.json({ ${pkCol}: req.params.${pkCol}, ${vals} });\n`;
-        } else {
-          out += `    res.json({ message: 'Updated' });\n`;
-        }
-      } else if (method === 'DELETE') {
-        out += `    await pool.request()\n`;
-        out += `      .input('${pkCol}', sql.Int, req.params.${pkCol})\n`;
-        out += `      .query('DELETE FROM [${tableName}] WHERE ${pkCol} = @${pkCol}');\n`;
-        out += `    res.json({ message: 'Deleted' });\n`;
-      }
-
-      out += `  } catch (err) {\n    res.status(500).json({ error: err.message });\n  }\n};\n\n`;
-    }
-
-  } else if (dbType === 'oracle') {
-    out += `const { getConnection, oracledb } = require('../db');\n\n`;
-    const TBL = tableName.toUpperCase();
-    const PK = pkCol.toUpperCase();
-
-    for (const ep of endpoints) {
-      const isByIdPath = ep.fullPath.includes(':');
-      const method = ep.method.toUpperCase();
-      out += `// ${method} ${ep.fullPath}\nexports.${ep.handlerName} = async (req, res) => {\n  let conn;\n  try {\n    conn = await getConnection();\n`;
-
-      if (method === 'GET' && !isByIdPath) {
-        out += `    const result = await conn.execute('SELECT * FROM ${TBL}', [], { outFormat: oracledb.OUT_FORMAT_OBJECT });\n`;
-        out += `    res.json(result.rows);\n`;
-      } else if (method === 'GET') {
-        out += `    const result = await conn.execute('SELECT * FROM ${TBL} WHERE ${PK} = :1', [req.params.${pkCol}], { outFormat: oracledb.OUT_FORMAT_OBJECT });\n`;
-        out += `    if (!result.rows.length) return res.status(404).json({ message: 'Not found' });\n`;
-        out += `    res.json(result.rows[0]);\n`;
-      } else if (method === 'POST') {
-        if (nonPkNames.length > 0) {
-          const cols = nonPkNames.map(c => c.toUpperCase()).join(', ');
-          const ph = nonPkNames.map((_, i) => `:${i + 1}`).join(', ');
-          const vals = nonPkNames.join(', ');
-          out += `    const { ${vals} } = req.body;\n`;
-          out += `    await conn.execute('INSERT INTO ${TBL} (${cols}) VALUES (${ph})', [${vals}], { autoCommit: true });\n`;
-          out += `    res.status(201).json({ message: 'Created', ${vals} });\n`;
-        } else {
-          out += `    res.status(201).json({ message: 'Created' });\n`;
-        }
-      } else if (method === 'PUT' || method === 'PATCH') {
-        if (nonPkNames.length > 0) {
-          const set = nonPkNames.map((c, i) => `${c.toUpperCase()} = :${i + 1}`).join(', ');
-          const vals = nonPkNames.join(', ');
-          out += `    const { ${vals} } = req.body;\n`;
-          out += `    await conn.execute('UPDATE ${TBL} SET ${set} WHERE ${PK} = :${nonPkNames.length + 1}', [${vals}, req.params.${pkCol}], { autoCommit: true });\n`;
-          out += `    res.json({ ${pkCol}: req.params.${pkCol}, ${vals} });\n`;
-        } else {
-          out += `    res.json({ message: 'Updated' });\n`;
-        }
-      } else if (method === 'DELETE') {
-        out += `    await conn.execute('DELETE FROM ${TBL} WHERE ${PK} = :1', [req.params.${pkCol}], { autoCommit: true });\n`;
-        out += `    res.json({ message: 'Deleted' });\n`;
-      }
-
-      out += `  } catch (err) {\n    res.status(500).json({ error: err.message });\n  } finally {\n    if (conn) await conn.close();\n  }\n};\n\n`;
-    }
-  }
-
-  return out;
-}
+const commented = text => text.split('\n').map(line => '// ' + line).join('\n');
 
 // ─── Node.js File Builder ─────────────────────────────────────────────────────
 
-function buildNodeFiles(apis, projectName, version = 'express4', dbConfig = null) {
+function buildNodeProject(apis, projectName, version, dbConfig) {
   const files = {};
   const groups = groupByResource(apis);
   const cfg = NODE_VERSION_CONFIG[version] || NODE_VERSION_CONFIG.express4;
@@ -498,54 +191,54 @@ function buildNodeFiles(apis, projectName, version = 'express4', dbConfig = null
   // DB files
   if (dbConfig) {
     files['db/index.js'] = generateDbIndex(dbConfig);
+    files['db/request.js'] = generateRequestHelpers();
+    files['middleware/security.js'] = generateSecurityMiddleware();
     files['.env'] = generateEnvFile(dbConfig);
     files['.gitignore'] = '.env\nnode_modules/\n';
   }
 
   // Version-specific package.json
-  const dbDeps = dbConfig ? (DB_DEPENDENCIES[dbConfig.type] || {}) : {};
+  const dbDeps = dbConfig ? DB_DEPENDENCIES[dbConfig.type] : {};
   files['package.json'] = JSON.stringify({
     name: projectName,
     version: '1.0.0',
     description: `Generated by API Generator — ${cfg.note}`,
     main: 'app.js',
     engines: { node: cfg.nodeEngine },
-    scripts: { start: 'node app.js', dev: 'nodemon app.js' },
+    scripts: { start: 'node app.js', dev: 'node --watch app.js' },
     dependencies: {
       express: cfg.expressVersion,
       ...dbDeps
-    },
-    devDependencies: { nodemon: '^3.0.2' }
+    }
   }, null, 2);
 
-  files['README.md'] = buildReadme({ projectName, apis, version });
+  files['README.md'] = buildReadme({ projectName, apis, version, withDb: !!dbConfig });
 
   for (const [resource, endpoints] of Object.entries(groups)) {
-    const enriched = endpoints.map(ep => {
-      const subPath = ep.path.replace(new RegExp(`^/?${resource}`), '') || '/';
-      return {
-        ...ep,
-        subPath: subPath || '/',
-        fullPath: ep.path,
-        handlerName: toHandlerName(ep.method, ep.path)
-      };
-    });
+    const usedNames = new Set();
+    const enriched = endpoints.map(ep => ({
+      ...ep,
+      subPath: subPathOf(ep.path, resource) || '/',
+      fullPath: ep.path,
+      handlerName: uniqueName(toHandlerName(ep.method, ep.path), usedNames)
+    }));
 
     files[`routes/${resource}Route.js`] = buildRouteFile({
-      controllerName: resource,
+      controllerName: toVariable(resource),
+      resource,
       endpoints: enriched
     });
 
     const hasTableEndpoint = enriched.some(ep => ep.tableName);
-    if (dbConfig && hasTableEndpoint) {
-      files[`controllers/${resource}Controller.js`] = generateDbController(resource, enriched, dbConfig);
-    } else {
-      files[`controllers/${resource}Controller.js`] = buildControllerFile({ endpoints: enriched });
-    }
+    files[`controllers/${resource}Controller.js`] = dbConfig && hasTableEndpoint
+      ? generateDbController(resource, enriched, dbConfig, buildStubHandler)
+      : buildControllerFile({ endpoints: enriched });
 
-    const modelContent = endpoints.map(ep =>
-      `// ${ep.method} ${ep.path}\n// Request: ${JSON.stringify(ep.requestSchema, null, 2)}\n// Response: ${JSON.stringify(ep.responseSchema, null, 2)}`
-    ).join('\n\n');
+    const modelContent = endpoints.map(ep => [
+      `// ${ep.method} ${ep.path}`,
+      commented(`Request: ${JSON.stringify(ep.requestSchema, null, 2)}`),
+      commented(`Response: ${JSON.stringify(ep.responseSchema, null, 2)}`)
+    ].join('\n')).join('\n\n');
     files[`models/${resource}Model.js`] = `// Model: ${resource}\n\n${modelContent}\n`;
   }
 
@@ -554,14 +247,26 @@ function buildNodeFiles(apis, projectName, version = 'express4', dbConfig = null
 
 // ─── Dispatch by language + version ───────────────────────────────────────────
 
+const BUILDERS = {
+  python: buildPythonFiles,
+  csharp: buildCsharpFiles,
+  java:   buildJavaFiles,
+  nodejs: buildNodeProject
+};
+
+// Single entry point: validates every input once, then dispatches.
 function buildFiles(apis, projectName, language, version, dbConfig) {
-  switch (language) {
-    case 'python': return buildPythonFiles(apis, projectName, version, dbConfig);
-    case 'csharp': return buildCsharpFiles(apis, projectName, version, dbConfig);
-    case 'java':   return buildJavaFiles(apis, projectName, version, dbConfig);
-    default:       return buildNodeFiles(apis, projectName, version, dbConfig);
-  }
+  const builder = Object.hasOwn(BUILDERS, language) ? BUILDERS[language] : buildNodeProject;
+  return builder(
+    normalizeApis(apis),
+    toProjectName(projectName),
+    version || undefined,
+    validateDbConfig(dbConfig)
+  );
 }
+
+const buildNodeFiles = (apis, projectName, version, dbConfig) =>
+  buildFiles(apis, projectName, 'nodejs', version, dbConfig);
 
 module.exports = {
   buildFiles,

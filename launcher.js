@@ -38,9 +38,9 @@ function run(cmd, opts = {}) {
 // ─── 檢查 Node.js 版本 ────────────────────────────────────────────────────────
 function checkNode() {
   const version = process.versions.node;
-  const major = parseInt(version.split('.')[0], 10);
-  if (major < 18) {
-    fail(`需要 Node.js v18 以上，目前版本：v${version}\n請至 https://nodejs.org 下載最新版本`);
+  const [major, minor] = version.split('.').map(Number);
+  if (major < 22 || (major === 22 && minor < 12)) {
+    fail(`需要 Node.js v22.12 以上，目前版本：v${version}\n請至 https://nodejs.org 下載最新版本`);
   }
   ok(`Node.js v${version}`);
 }
@@ -48,16 +48,16 @@ function checkNode() {
 // ─── 安裝依賴 ─────────────────────────────────────────────────────────────────
 function ensureDeps() {
   const electronBin = path.join(ROOT, 'node_modules', '.bin', process.platform === 'win32' ? 'electron.cmd' : 'electron');
-  const reactBin    = path.join(ROOT, 'node_modules', '.bin', process.platform === 'win32' ? 'react-scripts.cmd' : 'react-scripts');
+  const esbuildBin  = path.join(ROOT, 'node_modules', '.bin', process.platform === 'win32' ? 'esbuild.cmd' : 'esbuild');
 
-  if (fs.existsSync(electronBin) && fs.existsSync(reactBin)) {
+  if (fs.existsSync(electronBin) && fs.existsSync(esbuildBin)) {
     ok('依賴已安裝');
     return;
   }
 
   step('安裝依賴（首次執行約需 2–3 分鐘）...');
   try {
-    run('npm install --legacy-peer-deps');
+    run('npm install');
     ok('依賴安裝完成');
   } catch {
     fail('npm install 失敗，請確認網路連線後重試');
@@ -71,7 +71,7 @@ function ensureBuild() {
   // 檢查 build 是否存在且比 src 新
   if (fs.existsSync(buildIndex)) {
     const buildTime = fs.statSync(buildIndex).mtimeMs;
-    const srcFiles  = getAllFiles(path.join(ROOT, 'src'));
+    const srcFiles  = ['src', 'public', 'scripts'].flatMap(dir => getAllFiles(path.join(ROOT, dir)));
     const latestSrc = srcFiles.reduce((max, f) => {
       const t = fs.statSync(f).mtimeMs;
       return t > max ? t : max;
@@ -87,7 +87,7 @@ function ensureBuild() {
   }
 
   try {
-    run('npx react-scripts build', { env: { ...process.env, GENERATE_SOURCEMAP: 'false', CI: 'false' } });
+    run('node scripts/build.js');
     ok('React build 完成');
   } catch {
     fail('React build 失敗，請檢查 src/ 目錄中的錯誤');

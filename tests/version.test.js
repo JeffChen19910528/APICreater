@@ -127,21 +127,21 @@ describe('C# 版本差異 — Minimal Hosting vs Startup.cs', () => {
     const csproj = Object.entries(files).find(([k]) => k.endsWith('.csproj'));
     assert.ok(csproj, '.csproj 應存在');
     assert.ok(csproj[1].includes('net8.0'), 'target framework 應為 net8.0');
-    assert.ok(csproj[1].includes('6.5.0'), 'Swashbuckle 應為 6.5.0');
+    assert.ok(csproj[1].includes('6.9.0'), 'Swashbuckle 應為 6.9.0');
   });
 
   it('net6: .csproj 應為 net6.0', async () => {
     const files = await generatePreview({ apis: BASIC_APIS, projectName: 'Test', language: 'csharp', version: 'net6' });
     const csproj = Object.entries(files).find(([k]) => k.endsWith('.csproj'));
     assert.ok(csproj[1].includes('net6.0'), 'target framework 應為 net6.0');
-    assert.ok(csproj[1].includes('6.4.0'), 'Swashbuckle 應為 6.4.0');
+    assert.ok(csproj[1].includes('6.9.0'), 'Swashbuckle 應為 6.9.0');
   });
 
   it('net5: .csproj 應為 net5.0', async () => {
     const files = await generatePreview({ apis: BASIC_APIS, projectName: 'Test', language: 'csharp', version: 'net5' });
     const csproj = Object.entries(files).find(([k]) => k.endsWith('.csproj'));
     assert.ok(csproj[1].includes('net5.0'), 'target framework 應為 net5.0');
-    assert.ok(csproj[1].includes('5.6.3'), 'Swashbuckle 應為 5.6.3');
+    assert.ok(csproj[1].includes('6.9.0'), 'Swashbuckle 應為 6.9.0');
   });
 
   it('net31: .csproj 應為 netcoreapp3.1', async () => {
@@ -199,9 +199,9 @@ describe('C# 版本差異 — Minimal Hosting vs Startup.cs', () => {
 
 describe('Java 版本差異 — Spring Boot 3 vs 2', () => {
 
-  it('springboot3: pom.xml 應使用 Spring Boot 3.2.0', async () => {
+  it('springboot3: pom.xml 應使用 Spring Boot 3.5', async () => {
     const files = await generatePreview({ apis: BASIC_APIS, projectName: 'Test', language: 'java', version: 'springboot3' });
-    assert.ok(files['pom.xml'].includes('3.2.0'), 'Spring Boot 版本應為 3.2.0');
+    assert.ok(files['pom.xml'].includes('<version>3.5.16</version>'), 'Spring Boot 版本應為 3.5.16');
   });
 
   it('springboot2: pom.xml 應使用 Spring Boot 2.7.18', async () => {
@@ -221,18 +221,18 @@ describe('Java 版本差異 — Spring Boot 3 vs 2', () => {
 
   it('springboot3: springdoc 應使用 2.x 版本', async () => {
     const files = await generatePreview({ apis: BASIC_APIS, projectName: 'Test', language: 'java', version: 'springboot3' });
-    assert.ok(files['pom.xml'].includes('2.3.0'), 'springdoc 應為 2.3.0');
+    assert.ok(files['pom.xml'].includes('2.8.17'), 'springdoc 應為 2.8.17');
   });
 
   it('springboot2: springdoc 應使用 1.x 版本', async () => {
     const files = await generatePreview({ apis: BASIC_APIS, projectName: 'Test', language: 'java', version: 'springboot2' });
-    assert.ok(files['pom.xml'].includes('1.7.0'), 'springdoc 應為 1.7.0');
+    assert.ok(files['pom.xml'].includes('1.8.0'), 'springdoc 應為 1.8.0');
   });
 
-  it('springboot3 README 應提及 Spring Boot 3.2 和 Java 17', async () => {
+  it('springboot3 README 應提及 Spring Boot 3.5 和 Java 17', async () => {
     const files = await generatePreview({ apis: BASIC_APIS, projectName: 'Test', language: 'java', version: 'springboot3' });
     const readme = files['README.md'];
-    assert.ok(readme.includes('3.2') || readme.includes('Java 17'), 'README 應提及版本資訊');
+    assert.ok(readme.includes('3.5') || readme.includes('Java 17'), 'README 應提及版本資訊');
   });
 
   it('springboot2 README 應提及 Spring Boot 2.7 和 Java 11', async () => {
